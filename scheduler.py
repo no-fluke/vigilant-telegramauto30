@@ -1193,9 +1193,16 @@ async def _run_auto_update(bot, doc):
 
             if track_tests:
                 await _throttle(api_base)
-                ts_list = await main.get_test_series_list(
-                    session, api_base, appx_uid, course_id, hdr
-                )
+                try:
+                    ts_list = await main.get_test_series_list(
+                        session, api_base, appx_uid, course_id, hdr
+                    )
+                except Exception as e:
+                    logger.error(f"[Scheduler] get_test_series_list failed auto={auto_id}: {e}")
+                    ts_list = []
+                if not ts_list:
+                    logger.warning(f"[Scheduler] No test series returned for auto={auto_id} "
+                                   f"subj='{subj_name}'")
 
                 for ts in ts_list:
                     series_id   = str(ts.get("id") or ts.get("test_series_id", ""))
@@ -1220,38 +1227,75 @@ async def _run_auto_update(bot, doc):
                     await asyncio.sleep(TOPIC_ITER_DELAY)
 
                     await _throttle(api_base)
-                    ts_subjects = await main.get_testseries_subjects(
-                        session, api_base, series_id, hdr
-                    )
-                    matched_subj = None
-                    for ts_subj in ts_subjects:
-                        ts_sid   = str(ts_subj.get("id") or ts_subj.get("subjectid") or
-                                       ts_subj.get("subject_id", ""))
+                    try:
+                        ts_subjects = await main.get_testseries_subjects(
+                            session, api_base, series_id, hdr
+                        )
+                    except Exception as e:
+                        logger.error(f"[Scheduler] get_testseries_subjects failed "
+                                     f"series={series_id}: {e}")
+                        continue
+                    def _ts_sid(x):
+                        # Same precedence as main.py's manual flow: subjectid first, then id.
+                        return str(x.get("subjectid") or x.get("id") or
+                                   x.get("subject_id") or "0")
+
+                    # Manual flow (main.py) falls back to a single "All Tests"
+                    # entry with subject id 0 when a series lists no subjects.
+                    if not ts_subjects:
+                        ts_subjects = [{"subjectid": 0, "subject_name": "All Tests", "id": 0}]
+
+                    all_tracked = doc.get("subjects", [])
+
+                    def _owner_subject_id(ts_subj) -> str:
+                        """
+                        Every test-series sub-subject belongs to exactly ONE tracked
+                        subject, so each test is sent once (seen-IDs are per subject):
+                          1. first tracked subject whose id/name matches it, else
+                          2. the first tracked subject (catch-all) — this makes sure
+                             tests under differently-named sub-subjects are NOT dropped,
+                             matching what main.py option 5 downloads.
+                        """
+                        sid_a = str(ts_subj.get("subjectid") or "")
+                        sid_b = str(ts_subj.get("id") or "")
                         ts_sname = (ts_subj.get("subject_name") or
-                                    ts_subj.get("name") or "").lower()
-                        if ts_sid == subj_id:
-                            matched_subj = ts_subj
-                            break
-                        if (subj_name.lower() in ts_sname or
-                                ts_sname in subj_name.lower()):
-                            matched_subj = ts_subj
-                            break
-                    if not matched_subj and ts_subjects:
-                        for ts_subj in ts_subjects:
-                            ts_sid = str(ts_subj.get("id") or ts_subj.get("subjectid") or
-                                         ts_subj.get("subject_id", "0"))
-                            if ts_sid in ("0", ""):
-                                matched_subj = ts_subj
-                                break
-                    if not matched_subj:
+                                    ts_subj.get("name") or "").lower().strip()
+                        for tsub in all_tracked:
+                            t_id   = str(tsub["subject_id"])
+                            t_name = (tsub.get("subject_name") or "").lower().strip()
+                            if t_id in (sid_a, sid_b) or (
+                                    ts_sname and t_name and
+                                    (t_name in ts_sname or ts_sname in t_name)):
+                                return t_id
+                        return str(all_tracked[0]["subject_id"]) if all_tracked else subj_id
+
+                    matched_subjs = [x for x in ts_subjects
+                                     if _owner_subject_id(x) == subj_id]
+                    if not matched_subjs:
                         continue
 
-                    matched_sid = str(matched_subj.get("id") or
-                                      matched_subj.get("subjectid") or
-                                      matched_subj.get("subject_id", "0"))
-                    await _throttle(api_base)
-                    tests = await main.get_testseries_tests(
-                        session, api_base, series_id, matched_sid, hdr
+                    tests = []
+                    _seen_in_series = set()
+                    for ms in matched_subjs:
+                        matched_sid = _ts_sid(ms)
+                        await _throttle(api_base)
+                        try:
+                            got = await main.get_testseries_tests(
+                                session, api_base, series_id, matched_sid, hdr
+                            )
+                        except Exception as e:
+                            logger.error(f"[Scheduler] get_testseries_tests failed "
+                                         f"series={series_id} subj={matched_sid}: {e}")
+                            got = []
+                        for t in got or []:
+                            tid = str(t.get("id") or t.get("test_id", ""))
+                            if tid and tid not in _seen_in_series:
+                                _seen_in_series.add(tid)
+                                tests.append(t)
+                    logger.info(
+                        f"[Scheduler] Tests: '{subj_name}' / '{series_name}' -> "
+                        f"{len(tests)} test(s) found, "
+                        f"{len([t for t in tests if str(t.get('id') or t.get('test_id','')) in seen_test_ids])} already sent"
                     )
 
                     for test in tests:
@@ -1261,49 +1305,61 @@ async def _run_auto_update(bot, doc):
                         if not test_id or test_id in seen_test_ids:
                             continue
 
-                        await _throttle(api_base)
-                        questions = await main.fetch_testseries_questions(
-                            session, api_base, test, hdr
-                        )
-                        if not questions:
-                            # Questions not available yet → not marked seen → retried next run
-                            continue
-
-                        tbase       = os.path.join(tmp_dir, f"test_{test_id}")
-                        actual_path = main.save_quiz_html(
-                            questions, tbase, test_title, watermark=brand
-                        )
-                        if not actual_path or not os.path.exists(actual_path):
-                            continue
-
-                        marks    = test.get("marks") or test.get("total_marks") or ""
-                        mins     = test.get("time")  or test.get("duration")    or ""
-                        meta     = []
-                        if marks: meta.append(f"{marks} marks")
-                        if mins:  meta.append(f"{mins} min")
-                        meta_str = f" <code>[{', '.join(meta)}]</code>" if meta else ""
-                        t_cap = (
-                            f"📝 <code>{test_title[:55]}</code>{meta_str}\n"
-                            f"<code>{len(questions)} questions</code>\n"
-                            f"Series: {series_name} | {brand}"
-                        )
-                        sent = await _send_to_topic(
-                            bot, sg_id, ts_thread_id, actual_path, t_cap,
-                            is_video=False,
-                            display_name=main.safe_filename(test_title) + ".html",
-                            progress_chat_id=user_id,
-                            progress_title=f"Test: {test_title[:40]}",
-                        )
-                        if sent:
-                            # Mark seen only after confirmed send
-                            new_test_ids.add(test_id)
-                            seen_test_ids.add(test_id)
-                            _mark_test_seen(user_id, auto_id, subj_id, test_id)
-                            total_new += 1
+                        # One bad test must never stop the remaining tests.
                         try:
-                            os.remove(actual_path)
-                        except Exception:
-                            pass
+                            await _throttle(api_base)
+                            questions = await main.fetch_testseries_questions(
+                                session, api_base, test, hdr
+                            )
+                            if not questions:
+                                # Questions not available yet -> not marked seen -> retried next run
+                                logger.warning(f"[Scheduler] Test '{test_title}' ({test_id}): "
+                                               f"no questions returned, will retry next run")
+                                continue
+
+                            tbase       = os.path.join(tmp_dir, f"test_{test_id}")
+                            actual_path = main.save_quiz_html(
+                                questions, tbase, test_title, watermark=brand
+                            )
+                            if not actual_path or not os.path.exists(actual_path):
+                                logger.warning(f"[Scheduler] Test '{test_title}' ({test_id}): "
+                                               f"could not build HTML file")
+                                continue
+
+                            marks    = test.get("marks") or test.get("total_marks") or ""
+                            mins     = test.get("time")  or test.get("duration")    or ""
+                            meta     = []
+                            if marks: meta.append(f"{marks} marks")
+                            if mins:  meta.append(f"{mins} min")
+                            meta_str = f" <code>[{', '.join(meta)}]</code>" if meta else ""
+                            t_cap = (
+                                f"📝 <code>{test_title[:55]}</code>{meta_str}\n"
+                                f"<code>{len(questions)} questions</code>\n"
+                                f"Series: {series_name} | {brand}"
+                            )
+                            sent = await _send_to_topic(
+                                bot, sg_id, ts_thread_id, actual_path, t_cap,
+                                is_video=False,
+                                display_name=main.safe_filename(test_title) + ".html",
+                                progress_chat_id=user_id,
+                                progress_title=f"Test: {test_title[:40]}",
+                            )
+                            if sent:
+                                # Mark seen only after confirmed send
+                                new_test_ids.add(test_id)
+                                seen_test_ids.add(test_id)
+                                _mark_test_seen(user_id, auto_id, subj_id, test_id)
+                                total_new += 1
+                            else:
+                                logger.warning(f"[Scheduler] Test '{test_title}' ({test_id}): "
+                                               f"send failed, will retry next run")
+                            try:
+                                os.remove(actual_path)
+                            except Exception:
+                                pass
+                        except Exception as e:
+                            logger.error(f"[Scheduler] Test '{test_title}' ({test_id}) "
+                                         f"failed: {e}", exc_info=True)
                         await asyncio.sleep(TOPIC_ITER_DELAY)  # brief pause between tests
 
             # ── Persist subject-level data ────────────────────────────────
