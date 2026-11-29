@@ -1,5 +1,4 @@
-
-
+"""
 COMMANDS:
   /start   — Welcome screen
   /appx    — Start AppX course downloader (main flow)
