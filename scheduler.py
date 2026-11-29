@@ -670,6 +670,7 @@ async def _run_auto_update(bot, doc):
         # this block only detects + prompts, it never blocks the scheduler.
         tracked_subject_ids = {str(s["subject_id"]) for s in doc.get("subjects", [])}
         pending_subjects    = doc.get("pending_subjects", {}) or {}
+        skipped_subject_ids = {str(x) for x in (doc.get("skipped_subjects", []) or [])}
 
         await _throttle(api_base)
         try:
@@ -682,7 +683,8 @@ async def _run_auto_update(bot, doc):
         for s in live_subjects or []:
             s_id = str(s.get("id") or s.get("subjectid") or s.get("subject_id", ""))
             s_name = s.get("subject_name") or s.get("name") or "Subject"
-            if not s_id or s_id in tracked_subject_ids or s_id in pending_subjects:
+            if (not s_id or s_id in tracked_subject_ids
+                    or s_id in pending_subjects or s_id in skipped_subject_ids):
                 continue
             newly_pending[s_id] = {"subject_name": s_name}
 
@@ -2048,7 +2050,10 @@ async def _on_subject_decision(bot: Client, cq: CallbackQuery):
     if action == "autosubj_skip":
         _aw().update_one(
             {"user_id": uid, "auto_id": auto_id},
-            {"$set": {"pending_subjects": pending}}
+            {
+                "$set":      {"pending_subjects": pending},
+                "$addToSet": {"skipped_subjects": subject_id},  # never ask again
+            }
         )
         await cq.answer("Skipped.")
         try:
@@ -2141,6 +2146,7 @@ async def _on_subject_decision(bot: Client, cq: CallbackQuery):
         {
             "$push": {"subjects": new_subject_doc},
             "$set":  {"pending_subjects": pending},
+            "$pull": {"skipped_subjects": subject_id},
         }
     )
     try:
