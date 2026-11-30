@@ -24,6 +24,7 @@ import json
 import base64
 import mmap
 import time
+import random
 import asyncio
 import struct
 import shutil
@@ -426,6 +427,8 @@ async def get_folder_contents(session, api_base, course_id, parent_id, hdr):
     r = await api_get(session,
         f"{api_base}/get/folder_contentsv2"
         f"?course_id={course_id}&parent_id={parent_id}", hdr)
+    # Random 3-5 s pause after every folder request to avoid rate limiting
+    await asyncio.sleep(random.uniform(3, 5))
     return r.get("data", [])
 
 # ══════════════════════════════════════════════════════
@@ -704,13 +707,21 @@ def is_direct_video_url(url: str) -> bool:
 # ══════════════════════════════════════════════════════
 
 async def resolve_video(session, api_base, course_id, video_id, hdr,
-                        prefer_quality: str = "720p"):
-    api_url = (f"{api_base}/get/fetchVideoDetailsById"
-               f"?course_id={course_id}&video_id={video_id}"
-               f"&ytflag=0&folder_wise_course=0")
-    r = await api_get(session, api_url, hdr)
-    d = r.get("data", {})
+                        prefer_quality: str = "720p",
+                        folder_wise: bool = False):
+    d = {}
+    # Try the expected folder_wise_course value first, then the other one
+    for fw in ((1, 0) if folder_wise else (0, 1)):
+        api_url = (f"{api_base}/get/fetchVideoDetailsById"
+                   f"?course_id={course_id}&video_id={video_id}"
+                   f"&ytflag=0&folder_wise_course={fw}")
+        r = await api_get(session, api_url, hdr)
+        d = r.get("data", {})
+        if d:
+            break
+        await asyncio.sleep(random.uniform(3, 5))
     if not d:
+        logging.warning(f"[resolve_video] empty data for video_id={video_id}")
         return None, None, None, None, [], []
 
     title         = d.get("Title") or f"video_{video_id}"
@@ -1501,6 +1512,7 @@ async def _collect_folder_recursive(session, api_base, course_id,
             await _collect_folder_recursive(
                 session, api_base, course_id, item["id"], hdr, out)
         else:
+            item["_folder"] = True
             out.append(item)
 
 
@@ -1801,13 +1813,36 @@ async def run_lecture_loop(
                 continue
 
         # ── Resolve URL ─────────────────────────────────────────────
+        _is_folder = bool(lec.get("_folder"))
         vtitle, url, xor_key, vtype, class_pdfs, all_candidates = \
             await resolve_video(
                 session, api_base, cid, lec_id, hdr,
-                prefer_quality=prefer_quality)
+                prefer_quality=prefer_quality,
+                folder_wise=_is_folder)
+
+        # Random 3-5 s pause after each request for folder-based courses
+        if _is_folder:
+            await asyncio.sleep(random.uniform(3, 5))
+
+        if i <= start_idx + 3:
+            _host = urllib.parse.urlparse(url or "").netloc or "none"
+            await bot_client.send_message(
+                channel_id,
+                f"🔎 Debug #{i}: type=`{vtype}` host=`{_host}` "
+                f"candidates={len(all_candidates or [])} "
+                f"pdfs={len(class_pdfs or [])} "
+                f"want_video={want_video} want_pdf={want_pdf}"
+            )
 
         if not url and not class_pdfs and not all_candidates:
             failed += 1
+            await bot_client.send_message(
+                channel_id,
+                f"⚠️ **Skipped (no link returned):** "
+                f"`{str(i).zfill(3)}) {title[:60]}`\n"
+                f"<blockquote>id={lec_id} type={mat or '?'} — "
+                f"API gave empty data (rate limit or unsupported item)</blockquote>"
+            )
             continue
 
         cc  = (
@@ -1831,6 +1866,9 @@ async def run_lecture_loop(
                 success += 1
             else:
                 failed += 1
+                await bot_client.send_message(
+                    channel_id,
+                    f"⚠️ **PDF failed:** `{str(i).zfill(3)}) {title[:60]}`")
 
             # Extra PDFs — class_pdfs here is already extras only (resolve_video strips index 0)
             for idx2, (suffix, purl) in enumerate(class_pdfs, start=2):
@@ -1848,9 +1886,15 @@ async def run_lecture_loop(
             continue
 
         if vtype == "pdf" and not want_pdf:
+            await bot_client.send_message(
+                channel_id,
+                f"⏭️ Skipped (PDF, PDFs not selected): `{str(i).zfill(3)}) {title[:60]}`")
             continue
 
         if vtype not in ("pdf",) and not want_video:
+            await bot_client.send_message(
+                channel_id,
+                f"⏭️ Skipped (video, videos not selected): `{str(i).zfill(3)}) {title[:60]}`")
             # Still send class PDFs even when skipping video
             if want_pdf and class_pdfs:
                 for suffix, purl in class_pdfs:
