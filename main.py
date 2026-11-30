@@ -133,7 +133,7 @@ BUTTONS_CONTACT = InlineKeyboardMarkup([[
 #  SAFE PROGRESS-MESSAGE EDIT
 # ══════════════════════════════════════════════════════
 
-async def safe_progress_edit(bot_client, chat_id, msg, text, **kwargs):
+async def safe_progress_edit(bot_client, chat_id, msg, text, pin: bool = False, **kwargs):
     """
     Edit a progress message. If it was deleted (e.g. by helper.send_vid
     after upload), send a new one and return it so the caller can keep
@@ -148,12 +148,13 @@ async def safe_progress_edit(bot_client, chat_id, msg, text, **kwargs):
         except Exception:
             pass
         new_msg = await bot_client.send_message(chat_id, text, **kwargs)
-        try:
-            await bot_client.pin_chat_message(
-                chat_id, new_msg.id, disable_notification=True
-            )
-        except Exception:
-            pass
+        if pin:
+            try:
+                await bot_client.pin_chat_message(
+                    chat_id, new_msg.id, disable_notification=True
+                )
+            except Exception:
+                pass
         return new_msg
 
 # ══════════════════════════════════════════════════════
@@ -1855,14 +1856,21 @@ async def run_lecture_loop(
             yield idx + start_idx + 1, lectures[idx]
             idx += 1
 
-    prog_msg = await bot_client.send_message(
+    # Batch name goes to the channel/group and is pinned once (never edited)
+    batch_msg = await bot_client.send_message(
         channel_id,
         f"<blockquote><b>🎯 Batch: {cname}</b></blockquote>"
     )
     try:
-        await bot_client.pin_chat_message(channel_id, prog_msg.id)
+        await bot_client.pin_chat_message(channel_id, batch_msg.id)
     except Exception:
         pass
+
+    # Live progress stays in the user's own chat and is never pinned
+    prog_msg = await bot_client.send_message(
+        m.chat.id,
+        f"<blockquote><b>🎯 Batch: {cname}</b>\n⏳ Starting…</blockquote>"
+    )
 
     # ── Background link fetcher ─────────────────────────────────────
     # Resolves links for upcoming lectures (and waits out the 3-5 s
@@ -1915,7 +1923,7 @@ async def run_lecture_loop(
         topic   = lec.get("_topic", "")
 
         prog_msg = await safe_progress_edit(
-            bot_client, channel_id, prog_msg,
+            bot_client, m.chat.id, prog_msg,
             f"<blockquote>"
             f"🚀 Progress: {i}/{tot_txt}{pct_txt}\n"
             f"📚 Title: {title[:50]}\n"
@@ -1980,7 +1988,7 @@ async def run_lecture_loop(
         if not url and not class_pdfs and not all_candidates:
             failed += 1
             await bot_client.send_message(
-                channel_id,
+                m.chat.id,
                 f"⚠️ **Skipped (no link returned):** "
                 f"`{str(i).zfill(3)}) {title[:60]}`\n"
                 f"<blockquote>id={lec_id} type={mat or '?'} — "
@@ -2010,7 +2018,7 @@ async def run_lecture_loop(
             else:
                 failed += 1
                 await bot_client.send_message(
-                    channel_id,
+                    m.chat.id,
                     f"⚠️ **PDF failed:** `{str(i).zfill(3)}) {title[:60]}`")
 
             # Extra PDFs — class_pdfs here is already extras only (resolve_video strips index 0)
@@ -2030,13 +2038,13 @@ async def run_lecture_loop(
 
         if vtype == "pdf" and not want_pdf:
             await bot_client.send_message(
-                channel_id,
+                m.chat.id,
                 f"⏭️ Skipped (PDF, PDFs not selected): `{str(i).zfill(3)}) {title[:60]}`")
             continue
 
         if vtype not in ("pdf",) and not want_video:
             await bot_client.send_message(
-                channel_id,
+                m.chat.id,
                 f"⏭️ Skipped (video, videos not selected): `{str(i).zfill(3)}) {title[:60]}`")
             # Still send class PDFs even when skipping video
             if want_pdf and class_pdfs:
