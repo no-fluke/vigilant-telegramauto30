@@ -257,6 +257,117 @@ async def _throttle(api_base: str,
         _domain_last_call[api_base] = time.monotonic()
 
 
+# ── Folder-based course support ───────────────────────────────────────────────
+# Folder courses have no subjects/topics, so we map them onto the same shapes:
+#   subject = top-level folder (a single wrapper like "Home" is skipped)
+#   topic   = every folder that directly contains files (path shown as A › B)
+# Everything downstream (threads, seen-IDs, captions) then works unchanged.
+
+_folder_cache: dict = {}        # (api_base, course_id, folder_id) -> (ts, files)
+_FOLDER_CACHE_TTL = 1800        # seconds
+
+
+def _is_folder_item(x: dict) -> bool:
+    return x.get("material_type") == "FOLDER"
+
+
+def _mark_files(items: list) -> list:
+    files = [x for x in items if not _is_folder_item(x)]
+    for it in files:
+        it["_folder"] = True
+    return files
+
+
+async def _folder_root(session, api_base, course_id, hdr,
+                       throttle_first: bool = False):
+    """Root listing, descending through single wrapper folders. -> (items, base_id)"""
+    main    = _m()
+    base_id = -1
+    if throttle_first:
+        await _throttle(api_base)
+    data = await main.get_folder_contents(session, api_base, course_id, base_id, hdr, delay=False)
+    while data:
+        fs = [x for x in data if _is_folder_item(x)]
+        fl = [x for x in data if not _is_folder_item(x)]
+        if len(fs) == 1 and not fl:
+            await _throttle(api_base)
+            inner = await main.get_folder_contents(
+                session, api_base, course_id, fs[0]["id"], hdr, delay=False)
+            if not inner:
+                break
+            base_id, data = fs[0]["id"], inner
+        else:
+            break
+    return data or [], base_id
+
+
+async def _is_folder_course(session, api_base, course_id, hdr) -> bool:
+    await _throttle(api_base)
+    data = await _m().get_folder_contents(session, api_base, course_id, -1, hdr, delay=False)
+    return bool(data)
+
+
+async def _folder_subjects(session, api_base, course_id, hdr,
+                           throttle_first: bool = False) -> list:
+    main = _m()
+    data, base_id = await _folder_root(
+        session, api_base, course_id, hdr, throttle_first)
+    subjects = [{"subjectid":     str(f["id"]),
+                 "subject_name":  main._folder_name(f),
+                 "_folder":       True}
+                for f in data if _is_folder_item(f)]
+    if any(not _is_folder_item(x) for x in data):
+        subjects.append({"subjectid":    f"root:{base_id}",
+                         "subject_name": "Course Files",
+                         "_folder":      True})
+    return subjects
+
+
+async def _walk_folder(session, api_base, course_id, folder_id, hdr,
+                       path: list, out: list, first_call: bool):
+    main = _m()
+    if not first_call:
+        await _throttle(api_base)
+    items = await main.get_folder_contents(session, api_base, course_id, folder_id, hdr, delay=False)
+    files = _mark_files(items)
+    if files:
+        _folder_cache[(api_base, str(course_id), str(folder_id))] = (time.monotonic(), files)
+        out.append({"topicid":    str(folder_id),
+                    "topic_name": " › ".join(path) or "General",
+                    "_folder":    True})
+    for f in items:
+        if _is_folder_item(f):
+            await _walk_folder(session, api_base, course_id, f["id"], hdr,
+                               path + [main._folder_name(f)], out, False)
+
+
+async def _folder_topics(session, api_base, course_id, subject_id, hdr,
+                         throttle_first: bool = False) -> list:
+    """Topics of a folder-subject. Caches each folder's files so the lecture
+    step does not have to list the same folder a second time."""
+    if str(subject_id).startswith("root:"):
+        return [{"topicid": str(subject_id), "topic_name": "Files", "_folder": True}]
+    if throttle_first:
+        await _throttle(api_base)
+    out: list = []
+    await _walk_folder(session, api_base, course_id, subject_id, hdr, [], out, True)
+    return out
+
+
+async def _folder_lectures(session, api_base, course_id, topic_id, hdr) -> list:
+    main = _m()
+    tid  = str(topic_id)
+    if tid.startswith("root:"):
+        base = int(tid.split(":", 1)[1])
+        return _mark_files(
+            await main.get_folder_contents(session, api_base, course_id, base, hdr, delay=False))
+    cached = _folder_cache.pop((api_base, str(course_id), tid), None)
+    if cached and time.monotonic() - cached[0] < _FOLDER_CACHE_TTL:
+        return cached[1]
+    return _mark_files(
+        await main.get_folder_contents(session, api_base, course_id, tid, hdr, delay=False))
+
+
 # ── Supergroup topic helpers ──────────────────────────────────────────────────
 
 async def _create_topic(supergroup_id: int, name: str):
@@ -602,6 +713,7 @@ async def _run_auto_update(bot, doc):
     track_quiz  = doc.get("track_quizzes",   True)
     track_tests = doc.get("track_tests",     True)
     prefer_q    = doc.get("prefer_quality",  "720p")
+    is_folder   = bool(doc.get("is_folder", False))
 
     tmp_dir = os.path.join(tempfile.gettempdir(), "auto_dl")
     os.makedirs(tmp_dir, exist_ok=True)
@@ -674,7 +786,10 @@ async def _run_auto_update(bot, doc):
 
         await _throttle(api_base)
         try:
-            live_subjects = await main.get_subjects(session, api_base, course_id, hdr)
+            if is_folder:
+                live_subjects = await _folder_subjects(session, api_base, course_id, hdr)
+            else:
+                live_subjects = await main.get_subjects(session, api_base, course_id, hdr)
         except Exception as e:
             logger.error(f"[Scheduler] get_subjects failed auto={auto_id}: {e}")
             live_subjects = []
@@ -732,9 +847,13 @@ async def _run_auto_update(bot, doc):
             known_topic_ids = {str(t["topic_id"]) for t in subj.get("topics", [])}
             await _throttle(api_base)
             try:
-                live_topics = await main.get_topics(
-                    session, api_base, course_id, subj_id, hdr
-                )
+                if is_folder:
+                    live_topics = await _folder_topics(
+                        session, api_base, course_id, subj_id, hdr)
+                else:
+                    live_topics = await main.get_topics(
+                        session, api_base, course_id, subj_id, hdr
+                    )
             except Exception as e:
                 logger.error(f"[Scheduler] get_topics failed subj={subj_id}: {e}")
                 live_topics = []
@@ -799,10 +918,50 @@ async def _run_auto_update(bot, doc):
                 new_quiz_ids  = set()
 
                 await _throttle(api_base)
-                lectures = await main.get_lectures(
-                    session, api_base, course_id, subj_id, topic_id, hdr
-                )
+                if is_folder:
+                    lectures = await _folder_lectures(
+                        session, api_base, course_id, topic_id, hdr)
+                else:
+                    lectures = await main.get_lectures(
+                        session, api_base, course_id, subj_id, topic_id, hdr
+                    )
                 total = len(lectures)
+
+                # ── Link prefetch ────────────────────────────────────────
+                # Resolve the next few links in the background while the
+                # current file downloads/uploads. Every call still goes through
+                # _throttle, so the per-domain 4-8s spacing is unchanged.
+                _QT = {"QUIZ", "TEST", "ATTEMPT", "EXERCISE", "ASSIGNMENT"}
+                _link_tasks: dict = {}
+
+                def _needs_resolve(l: dict) -> bool:
+                    lid = str(l.get("id") or "")
+                    if not lid:
+                        return False
+                    m_ = l.get("material_type", "")
+                    if m_.upper() in _QT or ("quiz" in m_.lower() and m_.upper() != "VIDEO"):
+                        return False
+                    return not ((not track_lec or lid in seen_lec_ids) and
+                                (not track_pdf or lid in seen_pdf_ids))
+
+                async def _resolve_task(l: dict):
+                    await _throttle(api_base)
+                    return await main.resolve_video(
+                        session, api_base, course_id, str(l.get("id")), hdr,
+                        prefer_quality=prefer_q,
+                        folder_wise=bool(l.get("_folder")))
+
+                def _prefetch_links(start: int, ahead: int = 3):
+                    started = 0
+                    for l in lectures[start:]:
+                        if started >= ahead:
+                            break
+                        if not _needs_resolve(l):
+                            continue
+                        lid = str(l.get("id"))
+                        if lid not in _link_tasks:
+                            _link_tasks[lid] = asyncio.create_task(_resolve_task(l))
+                        started += 1
 
                 for i, lec in enumerate(lectures, 1):
                     lec_id = str(lec.get("id") or "")   # always str for consistent seen-ID checks
@@ -906,12 +1065,9 @@ async def _run_auto_update(bot, doc):
                         continue   # nothing new to fetch for this lecture
 
                     # ── Resolve video / PDF URL ───────────────────────────
-                    await _throttle(api_base)
+                    _prefetch_links(i - 1)
                     vtitle, url, xor_key, vtype, class_pdfs, all_cands = \
-                        await main.resolve_video(
-                            session, api_base, course_id, lec_id, hdr,
-                            prefer_quality=prefer_q
-                        )
+                        await _link_tasks[lec_id]
 
                     if not url and not class_pdfs and not all_cands:
                         continue
@@ -1178,6 +1334,10 @@ async def _run_auto_update(bot, doc):
                                             pass
 
                     await asyncio.sleep(TOPIC_ITER_DELAY)  # brief pause between lectures
+
+                for _t in _link_tasks.values():
+                    if not _t.done():
+                        _t.cancel()
 
                 # ── Persist updated seen-ID sets ──────────────────────────
                 topic_doc["last_lecture_ids"] = list(seen_lec_ids | new_lec_ids)
@@ -1550,6 +1710,15 @@ async def addauto_handler(bot: Client, m: Message):
     async with aiohttp.ClientSession() as session:
         hdr      = main.make_headers(token, appx_uid)
         subj_raw = await main.get_subjects(session, api_base, course_id, hdr)
+        is_folder = False
+        if not subj_raw:
+            # No subjects → maybe a folder-based course
+            is_folder = await _is_folder_course(session, api_base, course_id, hdr)
+            if is_folder:
+                await wait2.edit_text(
+                    "📁 Folder-based course detected — folders will be used as subjects…")
+                subj_raw = await _folder_subjects(
+                    session, api_base, course_id, hdr, throttle_first=True)
 
     if not subj_raw:
         await wait2.edit_text("❌ No subjects found.")
@@ -1701,7 +1870,11 @@ async def addauto_handler(bot: Client, m: Message):
             sname = s.get("subject_name") or s.get("name") or "Subject"
             sid   = str(s.get("id") or s.get("subjectid") or s.get("subject_id", ""))
 
-            topics_raw = await main.get_topics(session, api_base, course_id, sid, hdr)
+            if is_folder:
+                topics_raw = await _folder_topics(
+                    session, api_base, course_id, sid, hdr, throttle_first=True)
+            else:
+                topics_raw = await main.get_topics(session, api_base, course_id, sid, hdr)
             if not topics_raw:
                 topics_raw = [{"topicid": "0", "topic_name": sname}]
 
@@ -1777,6 +1950,7 @@ async def addauto_handler(bot: Client, m: Message):
         "track_quizzes":  track_quiz,
         "track_tests":    track_tests,
         "subjects":       subjects_docs,
+        "is_folder":      is_folder,
         "is_active":      True,
         "added_at":       datetime.utcnow(),
         "last_run_at":    None,
@@ -2146,7 +2320,11 @@ async def _on_subject_decision(bot: Client, cq: CallbackQuery):
     async with aiohttp.ClientSession() as session:
         await _throttle(api_base)
         try:
-            topics_raw = await main.get_topics(session, api_base, course_id, subject_id, hdr)
+            if doc.get("is_folder"):
+                topics_raw = await _folder_topics(
+                    session, api_base, course_id, subject_id, hdr)
+            else:
+                topics_raw = await main.get_topics(session, api_base, course_id, subject_id, hdr)
         except Exception as e:
             logger.error(f"[Scheduler] get_topics failed for new subject {subject_id}: {e}")
             topics_raw = []
