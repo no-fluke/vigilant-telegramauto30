@@ -423,12 +423,15 @@ async def get_lectures(session, api_base, course_id, subject_id, topic_id, hdr):
     return sorted(r.get("data", []), key=lambda x: x.get("id", 0))
 
 
-async def get_folder_contents(session, api_base, course_id, parent_id, hdr):
+async def get_folder_contents(session, api_base, course_id, parent_id, hdr,
+                              delay: bool = True):
     r = await api_get(session,
         f"{api_base}/get/folder_contentsv2"
         f"?course_id={course_id}&parent_id={parent_id}", hdr)
     # Random 3-5 s pause after every folder request to avoid rate limiting
-    await asyncio.sleep(random.uniform(3, 5))
+    # (the scheduler passes delay=False because it has its own throttle)
+    if delay:
+        await asyncio.sleep(random.uniform(3, 5))
     return r.get("data", [])
 
 # ══════════════════════════════════════════════════════
