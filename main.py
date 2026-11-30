@@ -1504,15 +1504,25 @@ async def _bot_pick(bot_client: Client, m: Message,
     return selected if selected else list(items)
 
 
+def _folder_name(item: dict) -> str:
+    return str(item.get("Title") or item.get("title") or item.get("name")
+               or item.get("folder_name") or f"Folder {item.get('id', '?')}")
+
+
 async def _collect_folder_recursive(session, api_base, course_id,
-                                    parent_id, hdr, out):
+                                    parent_id, hdr, out, path=None):
+    path  = path or []
     items = await get_folder_contents(session, api_base, course_id, parent_id, hdr)
     for item in items:
         if item.get("material_type") == "FOLDER":
             await _collect_folder_recursive(
-                session, api_base, course_id, item["id"], hdr, out)
+                session, api_base, course_id, item["id"], hdr, out,
+                path=path + [_folder_name(item)])
         else:
-            item["_folder"] = True
+            item["_folder"]  = True
+            # Shown in progress as "📁 {subject} → {topic}"
+            item["_subject"] = path[0] if path else ""
+            item["_topic"]   = " → ".join(path[1:])
             out.append(item)
 
 
@@ -1522,9 +1532,34 @@ async def collect_all_lectures(bot_client: Client, m: Message,
 
     folder_data = await get_folder_contents(session, api_base, course_id, -1, hdr)
     if folder_data:
-        await m.reply_text("📁 Folder-based course detected, collecting all lectures…")
-        await _collect_folder_recursive(
-            session, api_base, course_id, -1, hdr, lectures)
+        top_folders = [x for x in folder_data if x.get("material_type") == "FOLDER"]
+        root_files  = [x for x in folder_data if x.get("material_type") != "FOLDER"]
+
+        choices = list(top_folders)
+        if root_files:
+            choices.append({"_root_files": True,
+                            "Title": f"📄 Loose files in course root ({len(root_files)})"})
+
+        await m.reply_text("📁 Folder-based course detected.")
+        chosen = await _bot_pick(
+            bot_client, m, choices,
+            lambda f: _folder_name(f),
+            "📁 Select Folder(s)"
+        )
+        if not chosen:
+            return []
+
+        for f in chosen:
+            if f.get("_root_files"):
+                for item in root_files:
+                    item["_folder"]  = True
+                    item["_subject"] = ""
+                    item["_topic"]   = ""
+                    lectures.append(item)
+                continue
+            await _collect_folder_recursive(
+                session, api_base, course_id, f["id"], hdr, lectures,
+                path=[_folder_name(f)])
         return lectures
 
     subjects = await get_subjects(session, api_base, course_id, hdr)
