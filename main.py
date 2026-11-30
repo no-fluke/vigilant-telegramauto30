@@ -1504,6 +1504,19 @@ async def _bot_pick(bot_client: Client, m: Message,
     return selected if selected else list(items)
 
 
+class _SkipList(list):
+    """List that drops the first `skip` appended items (used for 'start from')."""
+    def __init__(self, skip: int = 0):
+        super().__init__()
+        self._skip = skip
+        self._seen = 0
+
+    def append(self, item):
+        self._seen += 1
+        if self._seen > self._skip:
+            super().append(item)
+
+
 def _folder_name(item: dict) -> str:
     return str(item.get("Title") or item.get("title") or item.get("name")
                or item.get("folder_name") or f"Folder {item.get('id', '?')}")
@@ -1527,11 +1540,33 @@ async def _collect_folder_recursive(session, api_base, course_id,
 
 
 async def collect_all_lectures(bot_client: Client, m: Message,
-                               session, api_base, course_id, hdr) -> list:
+                               session, api_base, course_id, hdr,
+                               stream_ctl: dict = None) -> list:
+    """
+    stream_ctl (optional): for folder-based courses the lectures are collected
+    in a background task and returned as a list that keeps growing, so the
+    caller can start downloading right away.  The caller reads
+    stream_ctl["done"] (asyncio.Event) and stream_ctl["task"] afterwards.
+    """
     lectures: list = []
 
     folder_data = await get_folder_contents(session, api_base, course_id, -1, hdr)
     if folder_data:
+        # Skip wrapper levels: if a level has exactly one folder and nothing
+        # else (e.g. a single "Home" folder), go inside so the picker shows
+        # real sections instead of one entry that selects everything.
+        while True:
+            _fs = [x for x in folder_data if x.get("material_type") == "FOLDER"]
+            _fl = [x for x in folder_data if x.get("material_type") != "FOLDER"]
+            if len(_fs) == 1 and not _fl:
+                _inner = await get_folder_contents(
+                    session, api_base, course_id, _fs[0]["id"], hdr)
+                if not _inner:
+                    break
+                folder_data = _inner
+            else:
+                break
+
         top_folders = [x for x in folder_data if x.get("material_type") == "FOLDER"]
         root_files  = [x for x in folder_data if x.get("material_type") != "FOLDER"]
 
@@ -1549,18 +1584,44 @@ async def collect_all_lectures(bot_client: Client, m: Message,
         if not chosen:
             return []
 
-        for f in chosen:
-            if f.get("_root_files"):
-                for item in root_files:
-                    item["_folder"]  = True
-                    item["_subject"] = ""
-                    item["_topic"]   = ""
-                    lectures.append(item)
-                continue
-            await _collect_folder_recursive(
-                session, api_base, course_id, f["id"], hdr, lectures,
-                path=[_folder_name(f)])
-        return lectures
+        async def _collect_chosen(out):
+            for f in chosen:
+                if f.get("_root_files"):
+                    for item in root_files:
+                        item["_folder"]  = True
+                        item["_subject"] = ""
+                        item["_topic"]   = ""
+                        out.append(item)
+                    continue
+                await _collect_folder_recursive(
+                    session, api_base, course_id, f["id"], hdr, out,
+                    path=[_folder_name(f)])
+
+        if stream_ctl is None:
+            await _collect_chosen(lectures)
+            return lectures
+
+        # ── Streaming mode: collect in background, return a growing list ──
+        live = _SkipList(stream_ctl.get("start_idx", 0))
+        done = asyncio.Event()
+
+        async def _runner():
+            try:
+                await _collect_chosen(live)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logging.error(f"[stream collect] {e}")
+            finally:
+                done.set()
+
+        stream_ctl["done"] = done
+        stream_ctl["task"] = asyncio.create_task(_runner())
+
+        # Wait only until the first lecture shows up (or collection ends)
+        while not live and not done.is_set():
+            await asyncio.sleep(0.5)
+        return live
 
     subjects = await get_subjects(session, api_base, course_id, hdr)
     chosen_subjects = await _bot_pick(
@@ -1769,6 +1830,8 @@ async def run_lecture_loop(
     lectures: list,
     start_idx: int,
     downloads_dir: str,
+    lectures_done: asyncio.Event = None,
+    collector_task: asyncio.Task = None,
 ):
     """
     The inner loop that downloads lectures.  Extracted so both the
@@ -1777,6 +1840,17 @@ async def run_lecture_loop(
     """
     success = failed = 0
     total   = len(lectures)
+
+    async def _iter_lectures():
+        """Yield (number, lecture); waits for more while the list is still growing."""
+        idx = 0
+        while True:
+            while idx >= len(lectures):
+                if lectures_done is None or lectures_done.is_set():
+                    return
+                await asyncio.sleep(0.5)
+            yield idx + start_idx + 1, lectures[idx]
+            idx += 1
 
     prog_msg = await bot_client.send_message(
         channel_id,
@@ -1787,10 +1861,49 @@ async def run_lecture_loop(
     except Exception:
         pass
 
-    for i, lec in enumerate(lectures, start=start_idx + 1):
+    # ── Background link fetcher ─────────────────────────────────────
+    # Resolves links for upcoming lectures (and waits out the 3-5 s
+    # rate-limit delay) WHILE the current lecture is downloading/uploading.
+    PREFETCH_AHEAD = 3
+    link_q: asyncio.Queue = asyncio.Queue(maxsize=PREFETCH_AHEAD)
+    _QT = {"QUIZ", "TEST", "ATTEMPT", "EXERCISE", "ASSIGNMENT"}
+
+    async def _link_producer():
+        try:
+            async for j, l in _iter_lectures():
+                if cancel_requested.get(m.from_user.id, False):
+                    break
+                _mat = l.get("material_type", "")
+                if _mat.upper() in _QT or (
+                        "quiz" in _mat.lower() and _mat.upper() != "VIDEO"):
+                    await link_q.put((j, None))      # quizzes need no link
+                    continue
+                _fol = bool(l.get("_folder"))
+                try:
+                    res = await resolve_video(
+                        session, api_base, cid, l.get("id"), hdr,
+                        prefer_quality=prefer_quality, folder_wise=_fol)
+                except Exception as e:
+                    logging.warning(f"[prefetch] lecture {j}: {e}")
+                    res = (None, None, None, None, [], [])
+                await link_q.put((j, res))
+                if _fol:
+                    await asyncio.sleep(random.uniform(3, 5))
+        finally:
+            await link_q.put((None, None))           # end-of-stream marker
+
+    producer_task = asyncio.create_task(_link_producer())
+
+    async for i, lec in _iter_lectures():
         if cancel_requested.get(m.from_user.id, False):
             await m.reply_text("🚦 **STOPPED**")
             break
+
+        # Total is unknown ("?") while lectures are still being listed
+        _listing_done = lectures_done is None or lectures_done.is_set()
+        total         = len(lectures)
+        tot_txt       = str(total) if _listing_done else "?"
+        pct_txt       = f" ({i*100//total}%)" if (_listing_done and total) else ""
 
         title   = lec.get("Title") or f"Lecture_{lec.get('id','?')}"
         lec_id  = lec.get("id")
@@ -1801,13 +1914,19 @@ async def run_lecture_loop(
         prog_msg = await safe_progress_edit(
             bot_client, channel_id, prog_msg,
             f"<blockquote>"
-            f"🚀 Progress: {i}/{total} ({i*100//total}%)\n"
+            f"🚀 Progress: {i}/{tot_txt}{pct_txt}\n"
             f"📚 Title: {title[:50]}\n"
             f"📁 {subject} → {topic}\n"
             f"💃 Batch: {cname}"
             f"</blockquote>\n"
             f"🛑 /stop to cancel"
         )
+
+        # Prefetched link result for this lecture (one queue item per lecture)
+        qi, pre = await link_q.get()
+        if qi is None:                     # producer stopped early (/stop)
+            await m.reply_text("🚦 **STOPPED**")
+            break
 
         name     = safe_filename(title, i)
         out_path = os.path.join(downloads_dir, name)
@@ -1833,7 +1952,7 @@ async def run_lecture_loop(
                             caption=(
                                 f"📝 `{title[:60]}`\n"
                                 f"`{len(questions)} questions`\n"
-                                f"`{i}/{total}` | Batch: {cname}"
+                                f"`{i}/{tot_txt}` | Batch: {cname}"
                             )
                         )
                         os.remove(qfile)
@@ -1848,26 +1967,12 @@ async def run_lecture_loop(
                 continue
 
         # ── Resolve URL ─────────────────────────────────────────────
-        _is_folder = bool(lec.get("_folder"))
-        vtitle, url, xor_key, vtype, class_pdfs, all_candidates = \
-            await resolve_video(
+        if pre is None:                    # safety net: resolve inline
+            pre = await resolve_video(
                 session, api_base, cid, lec_id, hdr,
                 prefer_quality=prefer_quality,
-                folder_wise=_is_folder)
-
-        # Random 3-5 s pause after each request for folder-based courses
-        if _is_folder:
-            await asyncio.sleep(random.uniform(3, 5))
-
-        if i <= start_idx + 3:
-            _host = urllib.parse.urlparse(url or "").netloc or "none"
-            await bot_client.send_message(
-                channel_id,
-                f"🔎 Debug #{i}: type=`{vtype}` host=`{_host}` "
-                f"candidates={len(all_candidates or [])} "
-                f"pdfs={len(class_pdfs or [])} "
-                f"want_video={want_video} want_pdf={want_pdf}"
-            )
+                folder_wise=bool(lec.get("_folder")))
+        vtitle, url, xor_key, vtype, class_pdfs, all_candidates = pre
 
         if not url and not class_pdfs and not all_candidates:
             failed += 1
@@ -1951,7 +2056,7 @@ async def run_lecture_loop(
                 f'"{url}" -o "{out_path}.mp4"'
             )
             await bot_client.send_message(channel_id,
-                f"⬇️ YouTube: `{title[:60]}`\n`{i}/{total}`")
+                f"⬇️ YouTube: `{title[:60]}`\n`{i}/{tot_txt}`")
             filename = await helper.download_video(url, cmd, out_path)
             if filename:
                 await helper.send_vid(
@@ -2047,6 +2152,9 @@ async def run_lecture_loop(
 
         await asyncio.sleep(1)
 
+    producer_task.cancel()
+    if collector_task is not None and not collector_task.done():
+        collector_task.cancel()
     return success, failed
 
 # ══════════════════════════════════════════════════════
@@ -2367,21 +2475,9 @@ async def appx_main_flow(bot_client: Client, m: Message, user_id_tg: int):
             want_pdf   = dl_choice in ("2", "3")
             want_quiz  = dl_choice in ("3", "4")
 
-            # Collect lectures (with subject/topic prompts)
-            lec_status = await m.reply_text("⏳ Fetching content…")
-            lectures = await collect_all_lectures(
-                bot_client, m, session, api_base, cid, hdr)
-            await lec_status.delete()
-
-            if not lectures:
-                await m.reply_text("❌ No lectures found.")
-                continue
-
-            await m.reply_text(f"✅ Found **{len(lectures)}** lectures")
-
             # ── Start from ────────────────────────────────────────────────
             start_ask = await m.reply_text(
-                f"**Start from lecture number?** [1-{len(lectures)}, default 1]\n_20s timeout:_"
+                "**Start from lecture number?** [default 1]\n_20s timeout:_"
             )
             try:
                 start_msg: Message = await bot_client.listen(m.chat.id, timeout=20)
@@ -2391,9 +2487,6 @@ async def appx_main_flow(bot_client: Client, m: Message, user_id_tg: int):
             except asyncio.TimeoutError:
                 start_raw = "1"
                 await start_ask.delete()
-
-            start_idx = (int(start_raw) - 1) if start_raw.isdigit() else 0
-            lectures  = lectures[start_idx:]
 
             # ── Quality ───────────────────────────────────────────────────
             prefer_quality = "720p"
@@ -2462,6 +2555,34 @@ async def appx_main_flow(bot_client: Client, m: Message, user_id_tg: int):
             channel_id = (m.chat.id if "/d" in raw_chan
                           else (int(raw_chan) if raw_chan.lstrip("-").isdigit() else m.chat.id))
 
+            await m.reply_text(
+                "⚙️ **Settings saved.** The bot will now fetch and download "
+                "everything on its own.\n🛑 /stop to cancel"
+            )
+
+            start_idx = (int(start_raw) - 1) if start_raw.isdigit() else 0
+
+            # Collect lectures (folder courses stream: downloads start while
+            # the remaining folders are still being listed)
+            stream_ctl = {"start_idx": start_idx}
+            lec_status = await m.reply_text("⏳ Fetching content…")
+            lectures = await collect_all_lectures(
+                bot_client, m, session, api_base, cid, hdr,
+                stream_ctl=stream_ctl)
+            await lec_status.delete()
+
+            if not lectures:
+                await m.reply_text("❌ No lectures found.")
+                continue
+
+            if "done" in stream_ctl:
+                await m.reply_text(
+                    "▶️ **Starting now** — remaining folders are still being "
+                    "listed in the background.")
+            else:
+                await m.reply_text(f"✅ Found **{len(lectures)}** lectures")
+                lectures = lectures[start_idx:]
+
             success, failed = await run_lecture_loop(
                 bot_client=bot_client,
                 m=m,
@@ -2481,6 +2602,8 @@ async def appx_main_flow(bot_client: Client, m: Message, user_id_tg: int):
                 lectures=lectures,
                 start_idx=start_idx,
                 downloads_dir=downloads_dir,
+                lectures_done=stream_ctl.get("done"),
+                collector_task=stream_ctl.get("task"),
             )
 
             await bot_client.send_message(
