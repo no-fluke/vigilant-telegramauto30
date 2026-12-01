@@ -49,8 +49,27 @@ from pyrogram.handlers import MessageHandler, CallbackQueryHandler
 
 from telethon import TelegramClient
 from telethon.tl.types import InputPeerChannel, DocumentAttributeVideo
-from telethon.errors import FloodWaitError, BotMethodInvalidError
-from telethon.tl.functions.channels import GetForumTopicsRequest
+from telethon.errors import FloodWaitError
+
+# Optional: older Telethon versions don't have these. Without them the bot just
+# skips the "does this topic already exist in the group?" lookup.
+try:
+    from telethon.errors import BotMethodInvalidError
+except ImportError:                                   # pragma: no cover
+    class BotMethodInvalidError(Exception):
+        pass
+# The topic-list call moved between Telegram API versions:
+#   new Telethon: telethon.tl.functions.messages.GetForumTopicsRequest(peer=…)
+#   old Telethon: telethon.tl.functions.channels.GetForumTopicsRequest(channel=…)
+_FT_PEER_ARG = "peer"
+try:
+    from telethon.tl.functions.messages import GetForumTopicsRequest
+except ImportError:
+    try:
+        from telethon.tl.functions.channels import GetForumTopicsRequest
+        _FT_PEER_ARG = "channel"
+    except ImportError:                               # pragma: no cover
+        GetForumTopicsRequest = None
 
 import devgagantools
 from devgagantools import fast_upload, progress_bar_str
@@ -426,7 +445,12 @@ async def _folder_lectures(session, api_base, course_id, topic_id, hdr) -> list:
 # ── Supergroup topic helpers ──────────────────────────────────────────────────
 
 _handed_out_threads: set = set()   # threads given out in this process (not yet in DB)
-_topic_lookup_ok = True            # flips to False if Telegram refuses the lookup
+# Lookup needs a Telethon that has GetForumTopicsRequest; flips to False if
+# Telegram refuses the call for bots.
+_topic_lookup_ok = GetForumTopicsRequest is not None
+if not _topic_lookup_ok:
+    logger.warning("[Scheduler] Installed Telethon has no GetForumTopicsRequest — "
+                   "topic lookup disabled (upgrade telethon to enable it)")
 
 
 async def _find_existing_topic(supergroup_id: int, full_name: str):
@@ -439,8 +463,9 @@ async def _find_existing_topic(supergroup_id: int, full_name: str):
     try:
         tl  = await _get_tl_client()
         res = await tl(GetForumTopicsRequest(
-            channel=supergroup_id, offset_date=None,
-            offset_id=0, offset_topic=0, limit=100, q=full_name))
+            **{_FT_PEER_ARG: supergroup_id},
+            offset_date=None, offset_id=0, offset_topic=0,
+            limit=100, q=full_name))
     except BotMethodInvalidError:
         _topic_lookup_ok = False
         logger.warning("[Scheduler] Topic lookup not allowed for bots — "
