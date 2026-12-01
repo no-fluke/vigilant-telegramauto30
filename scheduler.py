@@ -37,6 +37,7 @@ import tempfile
 import subprocess
 import time
 import aiohttp
+from math import ceil
 import requests
 
 from datetime import datetime, timezone, timedelta
@@ -48,7 +49,8 @@ from pyrogram.handlers import MessageHandler, CallbackQueryHandler
 
 from telethon import TelegramClient
 from telethon.tl.types import InputPeerChannel, DocumentAttributeVideo
-from telethon.errors import FloodWaitError
+from telethon.errors import FloodWaitError, BotMethodInvalidError
+from telethon.tl.functions.channels import GetForumTopicsRequest
 
 import devgagantools
 from devgagantools import fast_upload, progress_bar_str
@@ -146,6 +148,59 @@ def _mark_test_seen(user_id: int, auto_id: int, subj_id: str, test_id: str):
     except Exception as e:
         logger.error(f"[Scheduler] _mark_test_seen failed uid={user_id} auto={auto_id} "
                      f"subj={subj_id} test={test_id}: {e}")
+
+
+def _persist_new_topic(user_id: int, auto_id: int, subj_id: str, topic_doc: dict):
+    """Save a freshly created topic to MongoDB IMMEDIATELY. Without this the new
+    thread only lives in memory until the end of the run, so a restart before
+    that point makes the next run create the same topic again."""
+    try:
+        _aw().update_one(
+            {"user_id": user_id, "auto_id": auto_id},
+            {"$push": {"subjects.$[s].topics": topic_doc}},
+            array_filters=[{
+                "s.subject_id": subj_id,
+                "s.topics.topic_id": {"$ne": topic_doc["topic_id"]},   # never twice
+            }]
+        )
+    except Exception as e:
+        logger.error(f"[Scheduler] _persist_new_topic failed auto={auto_id} "
+                     f"subj={subj_id} topic={topic_doc.get('topic_id')}: {e}")
+
+
+def _persist_ts_topic(user_id: int, auto_id: int, subj_id: str,
+                      series_id: str, thread_id: int):
+    """Same as above for test-series topics (subject-level ts_topic_map)."""
+    if not series_id or "." in series_id or series_id.startswith("$"):
+        return                                   # not a safe Mongo key
+    try:
+        _aw().update_one(
+            {"user_id": user_id, "auto_id": auto_id},
+            {"$set": {f"subjects.$[s].ts_topic_map.{series_id}": thread_id}},
+            array_filters=[{"s.subject_id": subj_id}]
+        )
+    except Exception as e:
+        logger.error(f"[Scheduler] _persist_ts_topic failed auto={auto_id} "
+                     f"subj={subj_id} series={series_id}: {e}")
+
+
+def _claimed_thread_ids(supergroup_id: int) -> set:
+    """Every thread id already assigned to some auto in this supergroup."""
+    claimed = set()
+    try:
+        for d in _aw().find({"supergroup_id": supergroup_id},
+                            {"subjects.topics.topic_thread_id": 1,
+                             "subjects.ts_topic_map": 1}):
+            for sj in d.get("subjects", []):
+                for t in sj.get("topics", []):
+                    if t.get("topic_thread_id"):
+                        claimed.add(int(t["topic_thread_id"]))
+                for v in (sj.get("ts_topic_map") or {}).values():
+                    if v:
+                        claimed.add(int(v))
+    except Exception as e:
+        logger.error(f"[Scheduler] _claimed_thread_ids failed: {e}")
+    return claimed
 
 
 # ── Fresh login (non-interactive) ────────────────────────────────────────────
@@ -370,7 +425,56 @@ async def _folder_lectures(session, api_base, course_id, topic_id, hdr) -> list:
 
 # ── Supergroup topic helpers ──────────────────────────────────────────────────
 
+_handed_out_threads: set = set()   # threads given out in this process (not yet in DB)
+_topic_lookup_ok = True            # flips to False if Telegram refuses the lookup
+
+
+async def _find_existing_topic(supergroup_id: int, full_name: str):
+    """Return the id of a topic with this exact title that already exists in the
+    group and is not assigned to another topic yet. None if there is none (or the
+    lookup is not possible)."""
+    global _topic_lookup_ok
+    if not _topic_lookup_ok:
+        return None
+    try:
+        tl  = await _get_tl_client()
+        res = await tl(GetForumTopicsRequest(
+            channel=supergroup_id, offset_date=None,
+            offset_id=0, offset_topic=0, limit=100, q=full_name))
+    except BotMethodInvalidError:
+        _topic_lookup_ok = False
+        logger.warning("[Scheduler] Topic lookup not allowed for bots — "
+                       "falling back to DB-only duplicate protection")
+        return None
+    except Exception as e:
+        logger.warning(f"[Scheduler] Topic lookup failed ({e}) — creating new topic")
+        return None
+
+    taken   = _claimed_thread_ids(supergroup_id) | _handed_out_threads
+    matches = sorted(
+        t.id for t in getattr(res, "topics", [])
+        if (getattr(t, "title", "") or "").strip() == full_name.strip()
+        and t.id not in taken
+    )
+    return matches[0] if matches else None
+
+
 async def _create_topic(supergroup_id: int, name: str):
+    """Create a forum topic — but only if the group does not already have an
+    unassigned topic with the same title (e.g. one created just before a restart)."""
+    full_name = f"📚 {name}"
+    existing  = await _find_existing_topic(supergroup_id, full_name)
+    if existing:
+        logger.info(f"[Scheduler] Reusing existing topic {existing} for '{name}'")
+        _handed_out_threads.add(existing)
+        return existing
+    thread_id = await _create_topic_raw(supergroup_id, name)
+    if thread_id:
+        _handed_out_threads.add(thread_id)
+    return thread_id
+
+
+async def _create_topic_raw(supergroup_id: int, name: str):
     try:
         r = requests.post(
             f"https://api.telegram.org/bot{BOT_TOKEN}/createForumTopic",
@@ -474,6 +578,137 @@ def _make_progress_bar(current: int, total: int, width: int = 10) -> str:
     return "█" * filled + "░" * (width - filled)
 
 
+# ── Large-video splitting (Telegram bot upload limit is 2000 MiB) ─────────────
+
+_TG_MAX_BYTES     = 2000 * 1024 * 1024   # anything above this cannot be uploaded
+_SPLIT_PART_BYTES = 1900 * 1024 * 1024   # target size per part (safety margin)
+
+
+def _split_video_sync(file_path: str, _depth: int = 0) -> list:
+    """Split a video into parts below the upload limit with ffmpeg (-c copy, no
+    re-encode). Returns the sorted list of part paths, or [] on failure."""
+    base, ext = os.path.splitext(file_path)
+    ext       = ext or ".mp4"
+    folder    = os.path.dirname(file_path) or "."
+    prefix    = os.path.basename(base) + "_part"
+
+    # Remove leftovers from an earlier failed run
+    for f in os.listdir(folder):
+        if f.startswith(prefix) and f.endswith(ext):
+            try:
+                os.remove(os.path.join(folder, f))
+            except OSError:
+                pass
+
+    try:
+        size  = os.path.getsize(file_path)
+        probe = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", file_path],
+            capture_output=True, text=True, timeout=60,
+        )
+        total_dur = float(probe.stdout.strip() or 0)
+    except Exception as e:
+        logger.error(f"[Scheduler] split probe failed: {e}")
+        return []
+    if total_dur <= 0:
+        return []
+
+    n_parts = max(2, ceil(size / _SPLIT_PART_BYTES))
+    seg_sec = max(1, ceil(total_dur / n_parts))
+
+    res = subprocess.run(
+        ["ffmpeg", "-y", "-i", file_path, "-c", "copy", "-map", "0",
+         "-f", "segment", "-segment_time", str(seg_sec),
+         "-reset_timestamps", "1", f"{base}_part%03d{ext}"],
+        capture_output=True, text=True,
+    )
+    if res.returncode != 0:
+        logger.error(f"[Scheduler] split ffmpeg failed: {res.stderr[-500:]}")
+        return []
+
+    parts = sorted(
+        os.path.join(folder, f) for f in os.listdir(folder)
+        if f.startswith(prefix) and f.endswith(ext)
+    )
+
+    # Keyframe cuts can overshoot — split again any part that is still too big
+    final = []
+    for part in parts:
+        if os.path.getsize(part) > _TG_MAX_BYTES and _depth < 2:
+            sub = _split_video_sync(part, _depth + 1)
+            if sub:
+                os.remove(part)
+                final.extend(sub)
+                continue
+        final.append(part)
+    return final
+
+
+async def _send_video_in_parts(bot, supergroup_id, topic_id, file_path, caption,
+                               display_name, progress_chat_id, progress_title):
+    """Split an oversized video and upload every part. True only if ALL parts sent."""
+    size      = os.path.getsize(file_path)
+    split_msg = None
+    if progress_chat_id:
+        try:
+            split_msg = await bot.send_message(
+                progress_chat_id,
+                f"✂️ <b>File is {_fmt_size(size)} — splitting into parts…</b>\n"
+                f"<code>{(display_name or os.path.basename(file_path))[:50]}</code>",
+                parse_mode=HTML
+            )
+        except Exception:
+            pass
+
+    parts = await asyncio.to_thread(_split_video_sync, file_path)
+
+    if split_msg:
+        try:
+            await split_msg.delete()
+        except Exception:
+            pass
+
+    if not parts:
+        logger.error(f"[Scheduler] Splitting failed for {file_path}")
+        if progress_chat_id:
+            try:
+                await bot.send_message(
+                    progress_chat_id,
+                    f"❌ <b>Splitting failed:</b> <code>{(display_name or '')[:50]}</code>",
+                    parse_mode=HTML
+                )
+            except Exception:
+                pass
+        return False
+
+    stem, ext = os.path.splitext(display_name or os.path.basename(file_path))
+    total     = len(parts)
+    all_ok    = True
+    for idx, part in enumerate(parts, start=1):
+        ok = await _send_to_topic(
+            bot, supergroup_id, topic_id, part,
+            f"{caption}\n\n📦 <b>Part {idx}/{total}</b>",
+            is_video=True,
+            display_name=f"{stem}_part{idx:03d}{ext}",
+            progress_chat_id=progress_chat_id,
+            progress_title=f"{progress_title or stem[:40]} (Part {idx}/{total})",
+        )
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+        if not ok:
+            all_ok = False
+            for rest in parts[idx:]:          # clean up parts we won't send
+                try:
+                    os.remove(rest)
+                except OSError:
+                    pass
+            break
+    return all_ok
+
+
 # ── Send file to topic WITH progress ─────────────────────────────────────────
 
 async def _send_to_topic(bot, supergroup_id, topic_id, file_path, caption,
@@ -495,6 +730,12 @@ async def _send_to_topic(bot, supergroup_id, topic_id, file_path, caption,
         return False
     if not display_name:
         display_name = os.path.basename(file_path)
+
+    # Videos above Telegram's limit are split and sent as parts
+    if is_video and os.path.getsize(file_path) > _TG_MAX_BYTES:
+        return await _send_video_in_parts(
+            bot, supergroup_id, topic_id, file_path, caption,
+            display_name, progress_chat_id, progress_title)
 
     file_size  = os.path.getsize(file_path)
     thumb_path = _make_thumb(file_path) if is_video else None
@@ -615,6 +856,7 @@ async def _send_to_topic(bot, supergroup_id, topic_id, file_path, caption,
         try:
             # ── Send via Telethon using the uploaded file handle ──────────
             # Telethon resolves supergroup_id (int) automatically — no PeerIdInvalid.
+            sent_ok = False
             for attempt in range(4):
                 try:
                     if is_video:
@@ -646,6 +888,7 @@ async def _send_to_topic(bot, supergroup_id, topic_id, file_path, caption,
                             progress_callback=_tl_progress,  # FIX #progress-not-showing
                         )
                     logger.info(f"[Scheduler] Sent to topic: {display_name}")
+                    sent_ok = True
                     break
 
                 except FloodWaitError as fw:
@@ -660,6 +903,9 @@ async def _send_to_topic(bot, supergroup_id, topic_id, file_path, caption,
                 await edit_task
             except asyncio.CancelledError:
                 pass
+
+        if not sent_ok:
+            raise RuntimeError("send_file failed after 4 attempts")
 
         # ── Done ──────────────────────────────────────────────────────────
         # Just clean up the progress message instead of posting a final
@@ -881,6 +1127,7 @@ async def _run_auto_update(bot, doc):
                     "last_quiz_ids":    [],
                 })
                 known_topic_ids.add(t_id)
+                _persist_new_topic(user_id, auto_id, subj_id, new_topic_docs[-1])
 
             if new_topic_docs:
                 subj["topics"] = subj.get("topics", []) + new_topic_docs
@@ -1371,10 +1618,14 @@ async def _run_auto_update(bot, doc):
                     if not series_id:
                         continue
 
+                    _had_ts_thread = str(series_id) in ts_topic_map
                     ts_thread_id = await _get_or_create_topic(
                         sg_id, f"{subj_name} — {series_name}",
                         ts_topic_map, series_id
                     )
+                    if ts_thread_id and not _had_ts_thread:
+                        _persist_ts_topic(user_id, auto_id, subj_id,
+                                          str(series_id), ts_thread_id)
                     if not ts_thread_id:
                         ts_thread_id = next(
                             (t.get("topic_thread_id")
