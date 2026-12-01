@@ -499,19 +499,60 @@ async def _create_topic(supergroup_id: int, name: str):
     return thread_id
 
 
+# Telegram rate-limits createForumTopic hard (HTTP 429 "retry after N").
+# 1) every creation waits a random 5-10 s after the previous one, and
+# 2) a 429 is waited out (retry_after + a little) and retried, not given up on.
+_TOPIC_GAP_RANGE      = (5, 10)     # seconds between two topic creations
+_TOPIC_MAX_ATTEMPTS   = 6
+_topic_create_lock    = asyncio.Lock()
+_last_topic_created_at = 0.0
+
+
+def _post_create_topic(supergroup_id: int, name: str) -> dict:
+    return requests.post(
+        f"https://api.telegram.org/bot{BOT_TOKEN}/createForumTopic",
+        json={"chat_id": supergroup_id, "name": f"📚 {name}"},
+        timeout=15
+    ).json()
+
+
 async def _create_topic_raw(supergroup_id: int, name: str):
-    try:
-        r = requests.post(
-            f"https://api.telegram.org/bot{BOT_TOKEN}/createForumTopic",
-            json={"chat_id": supergroup_id, "name": f"📚 {name}"},
-            timeout=15
-        ).json()
-        if r.get("ok"):
-            return r["result"]["message_thread_id"]
-        logger.error(f"[Scheduler] Topic creation failed: {r}")
-    except Exception as e:
-        logger.error(f"[Scheduler] Topic creation error: {e}")
-    return None
+    global _last_topic_created_at
+    async with _topic_create_lock:            # one creation at a time, bot-wide
+        gap  = random.uniform(*_TOPIC_GAP_RANGE)
+        wait = _last_topic_created_at + gap - time.monotonic()
+        if wait > 0:
+            await asyncio.sleep(wait)
+
+        try:
+            for attempt in range(1, _TOPIC_MAX_ATTEMPTS + 1):
+                try:
+                    r = await asyncio.to_thread(_post_create_topic, supergroup_id, name)
+                except Exception as e:
+                    logger.error(f"[Scheduler] Topic creation error: {e}")
+                    await asyncio.sleep(random.uniform(*_TOPIC_GAP_RANGE))
+                    continue
+
+                if r.get("ok"):
+                    return r["result"]["message_thread_id"]
+
+                if r.get("error_code") == 429:
+                    retry_after = int((r.get("parameters") or {}).get("retry_after", 20))
+                    pause = retry_after + random.uniform(2, 5)
+                    logger.warning(
+                        f"[Scheduler] Topic creation rate-limited — waiting "
+                        f"{pause:.0f}s (attempt {attempt}/{_TOPIC_MAX_ATTEMPTS})")
+                    await asyncio.sleep(pause)
+                    continue
+
+                logger.error(f"[Scheduler] Topic creation failed: {r}")
+                return None                   # real error (permissions etc.) — don't retry
+
+            logger.error(f"[Scheduler] Topic creation gave up after "
+                         f"{_TOPIC_MAX_ATTEMPTS} attempts: '{name}'")
+            return None
+        finally:
+            _last_topic_created_at = time.monotonic()
 
 async def _delete_topic(supergroup_id: int, thread_id: int):
     try:
