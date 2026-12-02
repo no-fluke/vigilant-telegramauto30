@@ -36,6 +36,7 @@ import random
 import tempfile
 import subprocess
 import time
+import functools
 import aiohttp
 from math import ceil
 import requests
@@ -80,7 +81,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 
 from db import db
-from vars import CREDIT, BOT_TOKEN, API_ID, API_HASH
+from vars import CREDIT, BOT_TOKEN, API_ID, API_HASH, OWNER
 
 MAX_AUTOS_PER_USER = 100
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -2714,6 +2715,46 @@ async def _on_subject_decision(bot: Client, cq: CallbackQuery):
 #  SCHEDULER STARTUP — call once from main.py
 # ════════════════════════════════════════════════════════════════════════════
 
+def _require_auth(handler):
+    """Same access rule as /appx in main.py: only authorised (premium) users.
+    Fails closed — if the check itself errors, access is denied."""
+    @functools.wraps(handler)
+    async def wrapper(bot: Client, update):
+        user = getattr(update, "from_user", None)
+        uid  = user.id if user else None
+        allowed = False
+        if uid is not None:
+            try:
+                me      = await bot.get_me()
+                allowed = bool(db.is_user_authorized(uid, me.username))
+            except Exception as e:
+                logger.error(f"[Scheduler] auth check failed for {uid}: {e}")
+
+        if allowed:
+            return await handler(bot, update)
+
+        logger.warning(f"[Scheduler] Access denied for user {uid} "
+                       f"({handler.__name__})")
+        if isinstance(update, CallbackQuery):
+            try:
+                await update.answer("❌ Access denied — Premium members only.",
+                                    show_alert=True)
+            except Exception:
+                pass
+        else:
+            try:
+                await update.reply_text(
+                    f"<blockquote>❌ **Access Denied!**\n"
+                    f"You are not a Premium member.\n"
+                    f"Your User ID: `{uid}`</blockquote>\n\n"
+                    f"Contact [{CREDIT}](tg://openmessage?user_id={OWNER}) to get access.",
+                    disable_web_page_preview=True
+                )
+            except Exception:
+                pass
+    return wrapper
+
+
 async def start_scheduler(bot: Client):
     _ensure_indexes()
 
@@ -2724,11 +2765,13 @@ async def start_scheduler(bot: Client):
         ("delauto", delauto_handler),
     ]:
         bot.add_handler(
-            MessageHandler(handler, filters.command(cmd) & filters.private)
+            MessageHandler(_require_auth(handler),
+                           filters.command(cmd) & filters.private)
         )
 
     bot.add_handler(
-        CallbackQueryHandler(_on_subject_decision, filters.regex(r"^autosubj_(add|skip):"))
+        CallbackQueryHandler(_require_auth(_on_subject_decision),
+                             filters.regex(r"^autosubj_(add|skip):"))
     )
 
     scheduler = AsyncIOScheduler(timezone="UTC")
