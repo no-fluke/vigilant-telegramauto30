@@ -1543,9 +1543,48 @@ async def _collect_folder_recursive(session, api_base, course_id,
             out.append(item)
 
 
+async def collect_normal_lectures(bot_client: Client, m: Message,
+                                  session, api_base, course_id, hdr) -> list:
+    """Normal (non-folder) course: pick subjects -> pick topics -> fetch lectures."""
+    lectures: list = []
+
+    subjects = await get_subjects(session, api_base, course_id, hdr)
+    chosen_subjects = await _bot_pick(
+        bot_client, m, subjects,
+        lambda s: s.get("subject_name", "?"),
+        "📚 Select Subject(s)"
+    )
+    if not chosen_subjects:
+        return []
+
+    for sub in chosen_subjects:
+        si = sub.get("subjectid")
+        sn = sub.get("subject_name", "")
+        topics = await get_topics(session, api_base, course_id, si, hdr)
+        chosen_topics = await _bot_pick(
+            bot_client, m, topics,
+            lambda t: t.get("topic_name", "?"),
+            f"📌 Topics in '{sn}'"
+        )
+        if not chosen_topics:
+            continue
+        for topic in chosen_topics:
+            ti   = topic.get("topicid")
+            tn   = topic.get("topic_name", "")
+            lecs = await get_lectures(session, api_base, course_id, si, ti, hdr)
+            for lec in lecs:
+                lec["_subject"] = sn
+                lec["_topic"]   = tn
+            lectures.extend(lecs)
+            await asyncio.sleep(0.3)
+
+    return lectures
+
+
 async def collect_all_lectures(bot_client: Client, m: Message,
                                session, api_base, course_id, hdr,
-                               stream_ctl: dict = None) -> list:
+                               stream_ctl: dict = None,
+                               prefetched_folder_data: list = None) -> list:
     """
     stream_ctl (optional): for folder-based courses the lectures are collected
     in a background task and returned as a list that keeps growing, so the
@@ -1554,7 +1593,10 @@ async def collect_all_lectures(bot_client: Client, m: Message,
     """
     lectures: list = []
 
-    folder_data = await get_folder_contents(session, api_base, course_id, -1, hdr)
+    if prefetched_folder_data is not None:
+        folder_data = prefetched_folder_data
+    else:
+        folder_data = await get_folder_contents(session, api_base, course_id, -1, hdr)
     if folder_data:
         # Skip wrapper levels: if a level has exactly one folder and nothing
         # else (e.g. a single "Home" folder), go inside so the picker shows
@@ -1627,37 +1669,8 @@ async def collect_all_lectures(bot_client: Client, m: Message,
             await asyncio.sleep(0.5)
         return live
 
-    subjects = await get_subjects(session, api_base, course_id, hdr)
-    chosen_subjects = await _bot_pick(
-        bot_client, m, subjects,
-        lambda s: s.get("subject_name", "?"),
-        "📚 Select Subject(s)"
-    )
-    if not chosen_subjects:
-        return []
-
-    for sub in chosen_subjects:
-        si = sub.get("subjectid")
-        sn = sub.get("subject_name", "")
-        topics = await get_topics(session, api_base, course_id, si, hdr)
-        chosen_topics = await _bot_pick(
-            bot_client, m, topics,
-            lambda t: t.get("topic_name", "?"),
-            f"📌 Topics in '{sn}'"
-        )
-        if not chosen_topics:
-            continue
-        for topic in chosen_topics:
-            ti   = topic.get("topicid")
-            tn   = topic.get("topic_name", "")
-            lecs = await get_lectures(session, api_base, course_id, si, ti, hdr)
-            for lec in lecs:
-                lec["_subject"] = sn
-                lec["_topic"]   = tn
-            lectures.extend(lecs)
-            await asyncio.sleep(0.3)
-
-    return lectures
+    return await collect_normal_lectures(
+        bot_client, m, session, api_base, course_id, hdr)
 
 # ══════════════════════════════════════════════════════
 #  TEST SERIES FLOW
@@ -2486,10 +2499,37 @@ async def appx_main_flow(bot_client: Client, m: Message, user_id_tg: int):
             want_pdf   = dl_choice in ("2", "3")
             want_quiz  = dl_choice in ("3", "4")
 
+            # ── Detect course type (folder-based vs normal) ───────────────
+            folder_probe = await get_folder_contents(session, api_base, cid, -1, hdr)
+            is_folder_course = bool(folder_probe)
+
+            # ── NORMAL course: fetch & pick content FIRST ─────────────────
+            #    (subjects -> topics -> lectures -> "Found N")
+            normal_lectures = None
+            if not is_folder_course:
+                lec_status = await m.reply_text("⏳ Fetching content…")
+                normal_lectures = await collect_normal_lectures(
+                    bot_client, m, session, api_base, cid, hdr)
+                try:
+                    await lec_status.delete()
+                except Exception:
+                    pass
+
+                if not normal_lectures:
+                    await m.reply_text("❌ No lectures found.")
+                    continue
+
+                await m.reply_text(f"✅ Found **{len(normal_lectures)}** lectures")
+
             # ── Start from ────────────────────────────────────────────────
-            start_ask = await m.reply_text(
-                "**Start from lecture number?** [default 1]\n_20s timeout:_"
-            )
+            if normal_lectures is not None:
+                _start_prompt = (
+                    f"**Start from lecture number?** [1 – {len(normal_lectures)}, default 1]\n"
+                    "_20s timeout:_"
+                )
+            else:
+                _start_prompt = "**Start from lecture number?** [default 1]\n_20s timeout:_"
+            start_ask = await m.reply_text(_start_prompt)
             try:
                 start_msg: Message = await bot_client.listen(m.chat.id, timeout=20)
                 start_raw = start_msg.text.strip() if start_msg.text else "1"
@@ -2573,26 +2613,33 @@ async def appx_main_flow(bot_client: Client, m: Message, user_id_tg: int):
 
             start_idx = (int(start_raw) - 1) if start_raw.isdigit() else 0
 
-            # Collect lectures (folder courses stream: downloads start while
-            # the remaining folders are still being listed)
             stream_ctl = {"start_idx": start_idx}
-            lec_status = await m.reply_text("⏳ Fetching content…")
-            lectures = await collect_all_lectures(
-                bot_client, m, session, api_base, cid, hdr,
-                stream_ctl=stream_ctl)
-            await lec_status.delete()
 
-            if not lectures:
-                await m.reply_text("❌ No lectures found.")
-                continue
-
-            if "done" in stream_ctl:
-                await m.reply_text(
-                    "▶️ **Starting now** — remaining folders are still being "
-                    "listed in the background.")
+            if normal_lectures is not None:
+                # ── NORMAL course: lectures already collected above ───────
+                start_idx = max(0, min(start_idx, len(normal_lectures) - 1))
+                lectures  = normal_lectures[start_idx:]
             else:
-                await m.reply_text(f"✅ Found **{len(lectures)}** lectures")
-                lectures = lectures[start_idx:]
+                # ── FOLDER course: unchanged — folder picker, then stream ─
+                #    (downloads start while remaining folders are listed)
+                lec_status = await m.reply_text("⏳ Fetching content…")
+                lectures = await collect_all_lectures(
+                    bot_client, m, session, api_base, cid, hdr,
+                    stream_ctl=stream_ctl,
+                    prefetched_folder_data=folder_probe)
+                await lec_status.delete()
+
+                if not lectures:
+                    await m.reply_text("❌ No lectures found.")
+                    continue
+
+                if "done" in stream_ctl:
+                    await m.reply_text(
+                        "▶️ **Starting now** — remaining folders are still being "
+                        "listed in the background.")
+                else:
+                    await m.reply_text(f"✅ Found **{len(lectures)}** lectures")
+                    lectures = lectures[start_idx:]
 
             success, failed = await run_lecture_loop(
                 bot_client=bot_client,
