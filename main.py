@@ -386,7 +386,8 @@ async def appx_login(bot_client: Client, m: Message, api_base: str):
 #  APPX API — COURSES / SUBJECTS / TOPICS / LECTURES
 # ══════════════════════════════════════════════════════
 
-async def get_courses(session, api_base, user_id, hdr):
+async def get_paid_courses(session, api_base, user_id, hdr):
+    """Purchased courses (original logic)."""
     r = await api_get(session,
         f"{api_base}/get/mycoursev2?userid={user_id}&type=all", hdr)
     if r.get("data"):
@@ -400,6 +401,55 @@ async def get_courses(session, api_base, user_id, hdr):
                 courses.append(ct)
         return courses
     return []
+
+
+async def get_free_courses(session, api_base, hdr):
+    """Free courses from /get/freecourselist. Never raises."""
+    try:
+        r = await api_get(session, f"{api_base}/get/freecourselist?start=-1", hdr)
+        data = r.get("data") or []
+        if isinstance(data, dict):
+            data = list(data.values())
+        courses = []
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            # some responses nest the course list under "coursedt"
+            nested = item.get("coursedt")
+            for c in (nested if isinstance(nested, list) else [item]):
+                if not isinstance(c, dict):
+                    continue
+                if "id" not in c and "courseid" in c:
+                    c["id"] = c["courseid"]
+                if not c.get("course_name"):
+                    c["course_name"] = c.get("title") or c.get("name") or "?"
+                courses.append(c)
+        return courses
+    except Exception as e:
+        print(f"[AppX] free course fetch failed: {e}")
+        return []
+
+
+async def get_courses(session, api_base, user_id, hdr):
+    """Paid + free courses in one list (paid first, duplicates removed by id)."""
+    paid = await get_paid_courses(session, api_base, user_id, hdr)
+    free = await get_free_courses(session, api_base, hdr)
+
+    merged, seen = [], set()
+    for c in paid:
+        cid = str(c.get("id", ""))
+        if cid:
+            seen.add(cid)
+        merged.append(c)
+    for c in free:
+        cid = str(c.get("id", ""))
+        if cid and cid in seen:
+            continue            # already owned -> keep the paid entry
+        if cid:
+            seen.add(cid)
+        c["_free"] = True
+        merged.append(c)
+    return merged
 
 
 async def get_subjects(session, api_base, course_id, hdr):
@@ -2229,8 +2279,11 @@ async def appx_main_flow(bot_client: Client, m: Message, user_id_tg: int):
 
         chosen_courses = await _bot_pick(
             bot_client, m, courses,
-            lambda c: f"{c.get('course_name','?')} `(id:{c.get('id','?')})`",
-            "📚 Your Courses"
+            lambda c: (
+                f"{'🆓 ' if c.get('_free') else ''}"
+                f"{c.get('course_name','?')} `(id:{c.get('id','?')})`"
+            ),
+            "📚 Your Courses (🆓 = free)"
         )
         if not chosen_courses:
             await m.reply_text("❌ No course selected.")
