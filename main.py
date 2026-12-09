@@ -3129,6 +3129,9 @@ if __name__ == "__main__":
 load_cookies_from_db()
 os.makedirs(os.path.join(tempfile.gettempdir(), "downloads"), exist_ok=True)
 
+from keepalive import start_keepalive
+start_keepalive()  # self-ping every 30s
+
 from scheduler import start_scheduler
 
 asyncio.get_event_loop().run_until_complete(start_scheduler(bot))
